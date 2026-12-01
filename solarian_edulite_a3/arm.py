@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+from dataclasses import replace
 from typing import Literal
 
 from solarian.core.actuator_module import SPEED_BACKSTOP_MARGIN
@@ -33,7 +34,8 @@ IK_JOINTS = [
 class EduliteA3ArmConfig(ModuleConfig):
     #: ``mit``: every tick sends each motor its target, velocity, stiffness,
     #: damping and the torque that holds the arm against gravity. ``csp``: the
-    #: motors' own position loop, whose factory gains buzz under load.
+    #: motors' own position loop, with each actuator's ``motor_params`` as its
+    #: gains; the config template carries a tuned set.
     control_mode: Literal["mit", "csp"] = "mit"
     #: MIT stiffness (Nm/rad) and damping (Nm·s/rad): one value for every joint,
     #: or one per joint name. The vendor SDK's defaults.
@@ -45,12 +47,50 @@ class EduliteA3ArmConfig(ModuleConfig):
     #: mass (kg) and centre of mass (m) in the flange frame, +z pointing out.
     tool_mass_kg: float = 0.0
     tool_com: list[float] = [0.0, 0.0, 0.0]
-    #: Current cap (A) for CSP; ``None`` keeps the motor's own (RS00 15.5, EL05 11).
-    #: Lower pushes less hard into an obstacle; too low cannot hold the arm up.
-    motor_current_limit: float | None = None
+    #: CSP motor parameters: one value for every joint, or a map by joint name in
+    #: which a joint left out is not written. ``None`` writes nothing, so the
+    #: motor keeps what it has: its factory value after a power cycle, since these
+    #: writes are not saved to flash. An actuator's own ``motor_params``
+    #: (``limit_cur``, ``loc_kp``, ``spd_kp``, ``spd_ki``) are written after
+    #: these and win.
+    #: Current cap (A); factory RS00 15.5, EL05 11. It bounds how hard the
+    #: position loop pushes into a stop or an obstacle; too low cannot hold the
+    #: arm up.
+    motor_current_limit: float | dict[str, float] | None = None
+    #: Position loop Kp, speed loop Kp and Ki; vendor defaults 40, 6 and 0.02.
+    csp_loc_kp: float | dict[str, float] | None = None
+    csp_spd_kp: float | dict[str, float] | None = None
+    csp_spd_ki: float | dict[str, float] | None = None
     #: Never unlimited on this arm: the motors' own speed cap is derived from it,
     #: and they allow up to 33 (RS00) and 50 (EL05) rad/s.
     max_joint_speed: float = 0.3
+
+
+#: Robstride ``configure`` key -> the config field that sets it in CSP.
+CSP_MOTOR_PARAMS = {
+    "limit_cur": "motor_current_limit",
+    "loc_kp": "csp_loc_kp",
+    "spd_kp": "csp_spd_kp",
+    "spd_ki": "csp_spd_ki",
+}
+
+
+def csp_motor_params(cfg: EduliteA3ArmConfig) -> dict[str, dict[str, float]]:
+    """Per joint, the CSP parameters the config sets."""
+    params: dict[str, dict[str, float]] = {name: {} for name in IK_JOINTS}
+    for key, field in CSP_MOTOR_PARAMS.items():
+        value = getattr(cfg, field)
+        if value is None:
+            continue
+        if not isinstance(value, dict):
+            value = dict.fromkeys(IK_JOINTS, value)
+        # A misspelt joint would otherwise leave that motor on its factory value.
+        unknown = sorted(set(value) - set(IK_JOINTS))
+        if unknown:
+            raise ValueError(f"{field}: unknown joints {unknown}; expected some of {IK_JOINTS}")
+        for name, v in value.items():
+            params[name][key] = float(v)
+    return params
 
 
 def zero_pose_window(
@@ -148,10 +188,14 @@ class EduliteA3ArmModule(ArmModule):
                 ),
             )
         else:
-            limits = {"run_mode": int(RunMode.POSITION_CSP)}
-            if self.cfg.motor_current_limit is not None:
-                limits["limit_cur"] = self.cfg.motor_current_limit
-            self.configure_components(limits, component_names=IK_JOINTS)
+            self.configure_components(
+                {"run_mode": int(RunMode.POSITION_CSP)}, component_names=IK_JOINTS
+            )
+            for name, params in csp_motor_params(self.cfg).items():
+                if params:
+                    self.configure_components(params, component_names=[name])
+                    logger.info("EDULITE A3 '%s' %s: CSP %s", self.name, name, params)
+        self.apply_motor_params()
         self.enable_torque_holding()
         # After the enable: a disabled motor ignores a limit_spd write.
         self.apply_speed_backstop()
@@ -192,6 +236,11 @@ class EduliteA3ArmModule(ArmModule):
         # The sign check flips drive_mode in place, which moves the window.
         self._zero_pose_windows(calibration)
         super()._save_calibration(calibration)
+
+    def shift_zero(self, name: str, cal: MotorCalibration, ticks: int) -> MotorCalibration:
+        # Every save re-derives the window from the model limits, so a shifted
+        # window would be lost: the zero lives in homing_offset alone.
+        return replace(cal, homing_offset=cal.homing_offset + ticks)
 
     def calibrate(self) -> None:
         """Calibrate from one pose: the arm folded at rest, which is the model's zero.
