@@ -200,6 +200,10 @@ class EduliteA3ArmModule(ArmModule):
         # After the enable: a disabled motor ignores a limit_spd write.
         self.apply_speed_backstop()
 
+    def rest_joints(self) -> dict[str, float]:
+        """Folded at rest, the model's zero: the upper arm and forearm lie on their stops."""
+        return {name: 0.0 for name in IK_JOINTS}
+
     def apply_speed_backstop(self):
         """Cap every joint at margin x ``max_joint_speed``.
 
